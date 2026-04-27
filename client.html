@@ -1,0 +1,1718 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>MMO Test Client</title>
+  <style>
+    body { margin: 0; background: #111; }
+    canvas { display: block; margin: auto; background: #222; }
+  </style>
+</head>
+<body>
+<canvas id="game" width="800" height="800"></canvas>
+
+<script src="/assets/pixel_grass.js"></script>
+<script src="/assets/pixel_tree.js"></script>
+
+<script>
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+const socket = new WebSocket("ws://127.0.0.1:4000");
+
+let playerId = Number(localStorage.getItem("playerId"));
+if (!Number.isFinite(playerId) || playerId <= 0) {
+  playerId = Math.floor(Math.random() * 100000) + 1;
+  localStorage.setItem("playerId", String(playerId));
+}
+
+const TICK_MS = 50;
+const SPEED_PER_TICK = 5;
+
+let nextSeq = 1;
+let pendingInputs = [];
+
+let localError = { x: 0, y: 0 };
+
+const INTERP_DELAY_MS = 100;
+const SNAPSHOT_BUFFER_MAX = 3;
+let snapshots = [];
+
+const CELL_SIZE = 40;
+const PLAYER_RADIUS = 10;
+const GRID_W = Math.floor(canvas.width / CELL_SIZE);
+const GRID_H = Math.floor(canvas.height / CELL_SIZE);
+
+let blocked = new Array(GRID_W * GRID_H).fill(false);
+
+function setBlocked(x, y, v) {
+  if (x < 0 || y < 0 || x >= GRID_W || y >= GRID_H) return;
+  blocked[y * GRID_W + x] = v;
+}
+
+function isBlocked(x, y) {
+  if (x < 0 || y < 0 || x >= GRID_W || y >= GRID_H) return true;
+  return blocked[y * GRID_W + x];
+}
+
+// tree collision is handled as a small world-space rect near the roots (see collidesTreeRoots)
+
+const TREE_CELL_W = 2;
+const TREE_CELL_H = 2;
+const TREE_X = (GRID_W - 4) * CELL_SIZE;
+const TREE_Y = (GRID_H - 4) * CELL_SIZE;
+const TREE_ROOT_RX = 16;
+const TREE_ROOT_RY = 10;
+const TREE_PIXEL_SCALE = 0.35;
+const TREE_SPRITE_PX_W = 64;
+const TREE_SPRITE_PX_H = 64;
+
+// local state
+let players = {};      // latest snapshot
+let renderPlayers = {}; // interpolated positions
+let npcs = {};         // latest npc snapshot
+
+let targetNpcId = null;
+let lastAttackSendMs = 0;
+
+let damageTexts = [];
+
+let localFacing = "south";
+
+// input
+let keys = {};
+
+let lastFrameTime = performance.now();
+let simAccumulator = 0;
+
+window.addEventListener("keydown", e => {
+  const k = (e.key ?? "").toLowerCase();
+  const c = (e.code ?? "").toLowerCase();
+  keys[k] = true;
+  if (c) keys[c] = true;
+
+  if (c === "space" || c.startsWith("arrow")) {
+    e.preventDefault();
+  }
+});
+window.addEventListener("keyup", e => {
+  const k = (e.key ?? "").toLowerCase();
+  const c = (e.code ?? "").toLowerCase();
+  keys[k] = false;
+  if (c) keys[c] = false;
+
+  if (c === "space" || c.startsWith("arrow")) {
+    e.preventDefault();
+  }
+});
+
+canvas.addEventListener("contextmenu", (e) => {
+  e.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const my = e.clientY - rect.top;
+
+  let best = null;
+  let bestD2 = Infinity;
+  for (let id in npcs) {
+    const n = npcs[id];
+    const dx = n.x - mx;
+    const dy = n.y - my;
+    const d2 = dx * dx + dy * dy;
+    if (d2 <= (10 * 10) && d2 < bestD2) {
+      best = Number(id);
+      bestD2 = d2;
+    }
+  }
+
+  targetNpcId = best;
+});
+
+// receive state
+socket.onmessage = (event) => {
+  const msg = JSON.parse(event.data);
+
+  if (msg.type === "state") {
+    const nowMs = performance.now();
+    (msg.damage_events ?? []).forEach(ev => {
+      damageTexts.push({
+        is_npc: ev.is_npc,
+        entity_id: ev.entity_id,
+        x: ev.x,
+        y: ev.y,
+        amount: ev.amount,
+        color: ev.color,
+        t0: nowMs,
+      });
+    });
+
+    snapshots.push({ t: performance.now(), tick: msg.tick ?? 0, players: msg.players });
+    if (snapshots.length > SNAPSHOT_BUFFER_MAX) snapshots.shift();
+
+    players = {};
+    const visible = new Set();
+    msg.players.forEach(p => {
+      visible.add(String(p.id));
+      players[p.id] = { x: p.x, y: p.y, last_seq: p.last_seq, hp: p.hp };
+
+      if (p.id == playerId) {
+        if (!renderPlayers[playerId]) {
+          renderPlayers[playerId] = { x: p.x, y: p.y, hp: p.hp };
+        }
+
+        const before = { x: renderPlayers[playerId].x, y: renderPlayers[playerId].y };
+
+        renderPlayers[playerId].x = p.x;
+        renderPlayers[playerId].y = p.y;
+        renderPlayers[playerId].hp = p.hp;
+
+        pendingInputs = pendingInputs.filter(inp => inp.seq > (p.last_seq ?? 0));
+        pendingInputs.forEach(inp => applyInput(renderPlayers[playerId], inp.dir));
+
+        renderPlayers[playerId].facing = localFacing;
+
+        localError.x += (before.x - renderPlayers[playerId].x);
+        localError.y += (before.y - renderPlayers[playerId].y);
+      } else {
+        if (!renderPlayers[p.id]) {
+          renderPlayers[p.id] = { x: p.x, y: p.y, hp: p.hp };
+        }
+        renderPlayers[p.id].hp = p.hp;
+      }
+    });
+
+    for (let id in renderPlayers) {
+      if (id == playerId) continue;
+      if (!visible.has(String(id))) {
+        delete renderPlayers[id];
+      }
+    }
+
+    npcs = {};
+    const npcVisible = new Set();
+    (msg.npcs ?? []).forEach(n => {
+      npcVisible.add(String(n.id));
+      npcs[n.id] = { x: n.x, y: n.y, hp: n.hp, attack_target_id: n.attack_target_id };
+    });
+
+    if (targetNpcId == null) {
+      for (let id in npcs) {
+        const n = npcs[id];
+        if (n.attack_target_id != null && Number(n.attack_target_id) === Number(playerId)) {
+          targetNpcId = Number(id);
+          break;
+        }
+      }
+    }
+
+    if (targetNpcId != null && !npcs[String(targetNpcId)]) {
+      targetNpcId = null;
+    }
+    for (let id in npcs) {
+      if (!npcVisible.has(String(id))) {
+        delete npcs[id];
+      }
+    }
+  }
+};
+
+function applyInput(pos, dir) {
+  const dx = dir.x * SPEED_PER_TICK;
+  const dy = dir.y * SPEED_PER_TICK;
+
+  if (dir.x !== 0 || dir.y !== 0) {
+    if (dir.x < 0 && dir.y > 0) {
+      localFacing = "southwest";
+    } else if (dir.x > 0 && dir.y > 0) {
+      localFacing = "southeast";
+    } else if (dir.x > 0 && dir.y < 0) {
+      localFacing = "northeast";
+    } else if (dir.x < 0 && dir.y < 0) {
+      localFacing = "northwest";
+    } else {
+      if (Math.abs(dir.x) > Math.abs(dir.y)) {
+        localFacing = (dir.x > 0) ? "east" : "west";
+      } else {
+        localFacing = (dir.y > 0) ? "south" : "north";
+      }
+    }
+  }
+
+  moveWithSlide(pos, dx, dy);
+}
+
+function moveWithSlide(pos, dx, dy) {
+  if (dx !== 0) {
+    const next = { x: pos.x + dx, y: pos.y };
+    if (!collides(next)) {
+      pos.x = next.x;
+    } else {
+      tryEllipseSlideX(pos, next.x);
+    }
+  }
+  if (dy !== 0) {
+    const next = { x: pos.x, y: pos.y + dy };
+    if (!collides(next)) {
+      pos.y = next.y;
+    } else {
+      tryEllipseSlideY(pos, next.y);
+    }
+  }
+
+  if (pos.x < 0) pos.x = 0;
+  if (pos.y < 0) pos.y = 0;
+  if (pos.x > canvas.width) pos.x = canvas.width;
+  if (pos.y > canvas.height) pos.y = canvas.height;
+}
+
+function tryEllipseSlideX(pos, targetX) {
+  const eps = 0.001;
+  const probe = { x: targetX, y: pos.y };
+
+  const cx = TREE_X + (TREE_CELL_W * CELL_SIZE) * 0.5;
+  const cy = TREE_Y + (TREE_CELL_H * CELL_SIZE) - 4;
+
+  const rx = TREE_ROOT_RX + PLAYER_RADIUS;
+  const ry = TREE_ROOT_RY + PLAYER_RADIUS;
+  const nx = (probe.x - cx) / rx;
+  const inside = 1 - nx * nx;
+  if (inside <= 0) return false;
+
+  const dy = ry * Math.sqrt(inside);
+  const newY = (cy < probe.y) ? (cy + dy + eps) : (cy - dy - eps);
+  const candidate = { x: targetX, y: newY };
+  if (!collides(candidate)) {
+    pos.x = targetX;
+    pos.y = newY;
+    return true;
+  }
+
+  return false;
+}
+
+function drawCharacterSouth(ctx, frame, isWalking, isAttacking, attackFrame) {
+  const skin = "#f1c27d";
+  const hair = "#6b3f2a";
+  const eye = "#4a2c1f";
+  const tunic = "#f5f5f5";
+  const tunicEdge = "#e1e1e1";
+  const pants = "#8b5a2b";
+  const shoes = "#3b2416";
+  const hiltColor = "#3b2416";
+  const swordColor = "#cfd8dc";
+
+  const s = 2;
+  const crouch = (!isWalking && !isAttacking && ((frame ?? 0) === 1)) ? 1 : 0;
+  const walkFrame = ((frame ?? 0) === 1) ? 1 : 0;
+
+  ctx.imageSmoothingEnabled = false;
+
+  if (isAttacking) {
+    const atkFrame = ((attackFrame ?? 0) === 1) ? 1 : 0;
+
+    // head
+    ctx.fillStyle = skin;
+    ctx.fillRect(-4, -12 + crouch, 8, 8);
+
+    // hair (south-facing fringe)
+    ctx.fillStyle = hair;
+    ctx.fillRect(-4, -12 + crouch, 8, 3);
+    ctx.fillRect(-4, -9 + crouch, 2, 2);
+    ctx.fillRect(2, -9 + crouch, 2, 2);
+
+    // eyes
+    ctx.fillStyle = eye;
+    ctx.fillRect(-2, -8 + crouch, 1, 1);
+    ctx.fillRect(1, -8 + crouch, 1, 1);
+
+    // tunic / torso
+    ctx.fillStyle = tunic;
+    ctx.fillRect(-5, -4 + crouch, 10, 8);
+
+    ctx.fillStyle = tunicEdge;
+    ctx.fillRect(-5, 0 + crouch, 1, 4);
+    ctx.fillRect(4, 0 + crouch, 1, 4);
+
+    // right arm (down)
+    ctx.fillStyle = tunic;
+    ctx.fillRect(5, -3 + crouch, 2, 7);
+    ctx.fillStyle = skin;
+    ctx.fillRect(5, 4 + crouch, 2, 2);
+
+    ctx.fillStyle = pants;
+    ctx.fillRect(-5, 4 + crouch, 4, 6 - crouch);
+    ctx.fillRect(1, 4 + crouch, 4, 6 - crouch);
+    ctx.fillRect(-1, 4 + crouch, 2, 3);
+
+    // shoes
+    ctx.fillStyle = shoes;
+    ctx.fillRect(-5, 10, 4, 2);
+    ctx.fillRect(1, 10, 4, 2);
+
+    // left arm (raised high)
+    ctx.fillStyle = tunic;
+    ctx.fillRect(-8, -4 + crouch, 3, 3);
+    if (atkFrame === 0) {
+      // start of strike
+      ctx.fillRect(-9, -8 + crouch, 3, 5);
+      ctx.fillStyle = skin;
+      ctx.fillRect(-9, -11 + crouch, 3, 3);
+
+      // sword
+      ctx.fillStyle = hiltColor;
+      ctx.fillRect(-10, -12 + crouch, 5, 1);
+      ctx.fillStyle = swordColor;
+      ctx.fillRect(-8, -22 + crouch, 1, 11);
+    } else {
+      // end of strike
+      ctx.fillRect(-9, -2 + crouch, 3, 5);
+      ctx.fillStyle = skin;
+      ctx.fillRect(-9, 2 + crouch, 3, 3);
+
+      // sword
+      ctx.fillStyle = hiltColor;
+      ctx.fillRect(-10, 5 + crouch, 5, 1);
+      ctx.fillStyle = swordColor;
+      ctx.fillRect(-8, 5 + crouch, 1, 11);
+    }
+
+    return;
+  }
+
+  // head
+  ctx.fillStyle = skin;
+  ctx.fillRect(-4, -12 + crouch, 8, 8);
+
+  // hair (south-facing fringe)
+  ctx.fillStyle = hair;
+  ctx.fillRect(-4, -12 + crouch, 8, 3);
+  ctx.fillRect(-4, -9 + crouch, 2, 2);
+  ctx.fillRect(2, -9 + crouch, 2, 2);
+
+  // eyes
+  ctx.fillStyle = eye;
+  ctx.fillRect(-2, -8 + crouch, 1, 1);
+  ctx.fillRect(1, -8 + crouch, 1, 1);
+
+  // tunic / torso
+  ctx.fillStyle = tunic;
+  ctx.fillRect(-5, -4 + crouch, 10, 8);
+
+  ctx.fillStyle = tunicEdge;
+  ctx.fillRect(-5, 0 + crouch, 1, 4);
+  ctx.fillRect(4, 0 + crouch, 1, 4);
+
+  if (isWalking) {
+    // back limbs (smaller)
+    const backArmLeft = walkFrame === 0;
+    ctx.fillStyle = tunic;
+    ctx.fillRect(backArmLeft ? -7 : 5, -3, 2, 7);
+    ctx.fillStyle = skin;
+    ctx.fillRect(backArmLeft ? -7 : 5, 4, 2, 2);
+
+    // forward limbs (bigger)
+    const frontArmLeft = !backArmLeft;
+    ctx.fillStyle = tunic;
+    ctx.fillRect(frontArmLeft ? -7 : 4, -3, 3, 8);
+    ctx.fillStyle = skin;
+    ctx.fillRect(frontArmLeft ? -7 : 4, 5, 3, 2);
+  } else {
+    // arms
+    ctx.fillStyle = tunic;
+    ctx.fillRect(-7, -3 + crouch, 2, 7);
+    ctx.fillRect(5, -3 + crouch, 2, 7);
+
+    // hands
+    ctx.fillStyle = skin;
+    ctx.fillRect(-7, 4 + crouch, 2, 2);
+    ctx.fillRect(5, 4 + crouch, 2, 2);
+  }
+
+  if (isWalking) {
+    // back leg (smaller)
+    const backLegLeft = walkFrame === 1;
+    ctx.fillStyle = pants;
+    ctx.fillRect(backLegLeft ? -5 : 1, 4, 4, 6);
+
+    // crotch
+    ctx.fillRect(-1, 4, 2, 3);
+
+    // forward leg (bigger)
+    const frontLegLeft = !backLegLeft;
+    ctx.fillRect(frontLegLeft ? -5 : 0, 4, 5, 7);
+
+    // shoes
+    ctx.fillStyle = shoes;
+    ctx.fillRect(backLegLeft ? -5 : 1, 10, 4, 2);
+    ctx.fillRect(frontLegLeft ? -5 : 0, 11, 5, 2);
+  } else {
+    // pants
+    ctx.fillStyle = pants;
+    ctx.fillRect(-5, 4 + crouch, 4, 6 - crouch);
+    ctx.fillRect(1, 4 + crouch, 4, 6 - crouch);
+    ctx.fillRect(-1, 4 + crouch, 2, 3);
+
+    // shoes
+    ctx.fillStyle = shoes;
+    ctx.fillRect(-5, 10, 4, 2);
+    ctx.fillRect(1, 10, 4, 2);
+  }
+}
+
+function drawCharacterWest(ctx, frame, isWalking, isAttacking, attackFrame) {
+  const skin = "#f1c27d";
+  const hair = "#6b3f2a";
+  const eye = "#4a2c1f";
+  const tunic = "#f5f5f5";
+  const tunicEdge = "#e1e1e1";
+  const pants = "#8b5a2b";
+  const shoes = "#3b2416";
+  const hiltColor = "#3b2416";
+  const swordColor = "#cfd8dc";
+
+  const tunicShadow = "#e7e7e7";
+  const pantsShadow = "#5f3a17";
+
+  const walkFrame = ((frame ?? 0) === 1) ? 1 : 0;
+  const crouch = (!isWalking && !isAttacking && walkFrame === 1) ? 1 : 0;
+
+  ctx.imageSmoothingEnabled = false;
+
+  // head (profile)
+  ctx.fillStyle = skin;
+  ctx.fillRect(-3, -12 + crouch, 6, 8);
+
+  // hair (profile cap + back)
+  ctx.fillStyle = hair;
+  ctx.fillRect(-3, -12 + crouch, 6, 3);
+  ctx.fillRect(0, -12 + crouch, 3, 6);
+
+  // eye (single)
+  ctx.fillStyle = eye;
+  ctx.fillRect(-1, -8 + crouch, 1, 1);
+
+  // tunic / torso
+  ctx.fillStyle = tunic;
+  ctx.fillRect(-3, -4 + crouch, 6, 8);
+
+  // defined line between arm + torso (waist to armpit)
+  ctx.fillStyle = tunicEdge;
+  ctx.fillRect(-3, 0 + crouch, 1, 4);
+
+  if (isAttacking) {
+    const atkFrame = ((attackFrame ?? 0) === 1) ? 1 : 0;
+
+    // defined line between arm + torso (waist to armpit)
+    ctx.fillStyle = tunicEdge;
+    ctx.fillRect(-3, 0 + crouch, 1, 4);
+
+    // pants
+    ctx.fillStyle = pants;
+    ctx.fillRect(-3, 4 + crouch, 6, 6 - crouch);
+
+    // shoes
+    ctx.fillStyle = shoes;
+    ctx.fillRect(-3, 10, 6, 2);
+
+    // near arm + hand (profile) (draw last so it's on top)
+    ctx.fillStyle = tunic;
+    ctx.fillRect(0, -2 + crouch, 3, 7);
+    ctx.fillStyle = tunicEdge;
+    ctx.fillRect(0, -2 + crouch, 1, 7);
+    ctx.fillStyle = skin;
+    ctx.fillRect(0, 5 + crouch, 3, 2);
+
+    if (atkFrame === 0) {
+      // start of strike (weapon up)
+      ctx.fillStyle = tunic;
+      ctx.fillRect(-6, -6 + crouch, 3, 5);
+      ctx.fillStyle = skin;
+      ctx.fillRect(-6, -7 + crouch, 3, 1);
+
+      // sword
+      ctx.fillStyle = hiltColor;
+      ctx.fillRect(-7, -8 + crouch, 4, 1);
+      ctx.fillStyle = swordColor;
+      ctx.fillRect(-5, -17 + crouch, 1, 9);
+    } else {
+
+      // end of strike (diagonal up, mostly forward)
+      ctx.fillStyle = tunic;
+      ctx.fillRect(-8, -3 + crouch, 5, 3);
+      ctx.fillStyle = skin;
+      ctx.fillRect(-9, -4 + crouch, 1, 3);
+
+      // sword
+      ctx.fillStyle = hiltColor;
+      ctx.fillRect(-10, -4 + crouch, 1, 1);
+      ctx.fillRect(-11, -3 + crouch, 1, 1);
+      ctx.fillRect(-9, -5 + crouch, 1, 1);
+      ctx.fillRect(-8, -6 + crouch, 1, 1);
+      ctx.fillStyle = swordColor;
+      ctx.fillRect(-10, -5 + crouch, 1, 1);
+      ctx.fillRect(-11, -6 + crouch, 1, 1);
+      ctx.fillRect(-12, -7 + crouch, 1, 1);
+      ctx.fillRect(-13, -8 + crouch, 1, 1);
+      ctx.fillRect(-14, -9 + crouch, 1, 1);
+      ctx.fillRect(-15, -10 + crouch, 1, 1);
+      ctx.fillRect(-16, -11 + crouch, 1, 1);
+    }
+
+    return;
+  }
+
+  if (isWalking) {
+    const leftLegForward = walkFrame === 0;
+
+    // legs
+    // back/obscured leg
+    ctx.fillStyle = leftLegForward ? pantsShadow : pants;
+    if (leftLegForward) {
+      ctx.fillRect(0, 4, 3, 6);
+    } else {
+      ctx.fillRect(-3, 4, 6, 6);
+    }
+
+    // forward/swing leg (angled)
+    ctx.fillStyle = leftLegForward ? pants : pantsShadow;
+    if (leftLegForward) {
+      ctx.fillRect(-3, 4, 4, 3);
+      ctx.fillRect(-4, 7, 4, 2);
+      ctx.fillRect(-5, 9, 3, 2);
+    } else {
+      ctx.fillRect(-2, 5, 2, 2);
+      ctx.fillRect(-3, 7, 2, 2);
+      ctx.fillRect(-3, 9, 2, 2);
+    }
+
+    // shoes
+    ctx.fillStyle = shoes;
+    // back shoe (flat)
+    if (leftLegForward) {
+      ctx.fillRect(-1, 10, 4, 2);
+    } else {
+      ctx.fillRect(-3, 10, 6, 2);
+    }
+    // forward shoe with toe tip 1px up
+    const toeX = leftLegForward ? -5 : -4;
+    if (leftLegForward) {
+      ctx.fillRect(toeX, 10, 3, 2);
+      ctx.fillRect(toeX - 1, 9, 2, 2);
+    } else {
+      ctx.fillRect(toeX + 1, 10, 2, 2);
+      ctx.fillRect(toeX, 9, 1, 2);
+    }
+
+
+    // near arm + hand (profile) (draw last so it's on top)
+    ctx.fillStyle = tunic;
+    ctx.fillRect(0, -2 + crouch, 3, 7);
+    ctx.fillStyle = tunicEdge;
+    ctx.fillRect(0, -2 + crouch, 1, 7);
+    ctx.fillStyle = skin;
+    ctx.fillRect(0, 5 + crouch, 3, 2);
+  } else {
+    // pants
+    ctx.fillStyle = pants;
+    ctx.fillRect(-3, 4 + crouch, 6, 6 - crouch);
+
+    // near arm + hand (profile) (draw last so it's on top)
+    ctx.fillStyle = tunic;
+    ctx.fillRect(0, -2 + crouch, 3, 7);
+    ctx.fillStyle = tunicEdge;
+    ctx.fillRect(0, -2 + crouch, 1, 7);
+    ctx.fillStyle = skin;
+    ctx.fillRect(0, 5 + crouch, 3, 2);
+
+    // shoes
+    ctx.fillStyle = shoes;
+    ctx.fillRect(-3, 10, 6, 2);
+  }
+}
+
+function drawCharacterEast(ctx, frame, isWalking, isAttacking, attackFrame) {
+  const skin = "#f1c27d";
+  const hair = "#6b3f2a";
+  const eye = "#4a2c1f";
+  const tunic = "#f5f5f5";
+  const tunicEdge = "#e1e1e1";
+  const pants = "#8b5a2b";
+  const shoes = "#3b2416";
+  const hiltColor = "#3b2416";
+  const swordColor = "#cfd8dc";
+
+  const walkFrame = ((frame ?? 0) === 1) ? 1 : 0;
+  const crouch = (!isWalking && !isAttacking && walkFrame === 1) ? 1 : 0;
+
+  if (isAttacking) {
+    const atkFrame = ((attackFrame ?? 0) === 1) ? 1 : 0;
+
+    ctx.save();
+    ctx.scale(-1, 1);
+
+    ctx.fillStyle = skin;
+    ctx.fillRect(-3, -12 + crouch, 6, 8);
+
+    ctx.fillStyle = hair;
+    ctx.fillRect(-3, -12 + crouch, 6, 3);
+    ctx.fillRect(0, -12 + crouch, 3, 6);
+
+    ctx.fillStyle = eye;
+    ctx.fillRect(-1, -8 + crouch, 1, 1);
+
+    ctx.fillStyle = tunic;
+    ctx.fillRect(-3, -4 + crouch, 6, 8);
+
+    if (atkFrame === 1) {
+      ctx.fillStyle = tunicEdge;
+      ctx.fillRect(-3, 0 + crouch, 1, 4);
+    }
+
+    ctx.fillStyle = pants;
+    ctx.fillRect(-3, 4 + crouch, 6, 6 - crouch);
+
+    ctx.fillStyle = shoes;
+    ctx.fillRect(-3, 10, 6, 2);
+
+    if (atkFrame === 0) {
+      ctx.fillStyle = tunicEdge;
+      ctx.fillRect(-3, -1 + crouch, 5, 1);
+      ctx.fillRect(2, -4 + crouch, 1, 3);
+      ctx.fillStyle = tunic;
+      ctx.fillRect(-6, -6 + crouch, 3, 5);
+      ctx.fillStyle = skin;
+      ctx.fillRect(-6, -7 + crouch, 3, 1);
+
+      ctx.fillStyle = hiltColor;
+      ctx.fillRect(-7, -8 + crouch, 4, 1);
+      ctx.fillStyle = swordColor;
+      ctx.fillRect(-5, -17 + crouch, 1, 9);
+    } else {
+      ctx.fillStyle = tunicEdge;
+      ctx.fillRect(-3, -4 + crouch, 5, 1);
+      ctx.fillStyle = tunic;
+      ctx.fillRect(-8, -3 + crouch, 5, 3);
+      ctx.fillStyle = skin;
+      ctx.fillRect(-9, -4 + crouch, 1, 3);
+
+      ctx.fillStyle = hiltColor;
+      ctx.fillRect(-10, -4 + crouch, 1, 1);
+      ctx.fillRect(-11, -3 + crouch, 1, 1);
+      ctx.fillRect(-9, -5 + crouch, 1, 1);
+      ctx.fillRect(-8, -6 + crouch, 1, 1);
+      ctx.fillStyle = swordColor;
+      ctx.fillRect(-10, -5 + crouch, 1, 1);
+      ctx.fillRect(-11, -6 + crouch, 1, 1);
+      ctx.fillRect(-12, -7 + crouch, 1, 1);
+      ctx.fillRect(-13, -8 + crouch, 1, 1);
+      ctx.fillRect(-14, -9 + crouch, 1, 1);
+      ctx.fillRect(-15, -10 + crouch, 1, 1);
+      ctx.fillRect(-16, -11 + crouch, 1, 1);
+    }
+
+    ctx.restore();
+    return;
+  }
+
+  ctx.save();
+  ctx.scale(-1, 1);
+  drawCharacterWest(ctx, frame, isWalking);
+  ctx.restore();
+}
+
+function drawCharacterSouthWest(ctx, frame, isWalking, isAttacking, attackFrame, isMirrored, skipFrontArm) {
+  const skin = "#f1c27d";
+  const skinShadow = "#d8aa6d";
+  const hair = "#6b3f2a";
+  const eye = "#4a2c1f";
+  const tunic = "#f5f5f5";
+  const tunicShadow = "#e7e7e7";
+  const tunicEdge = "#e1e1e1";
+  const pants = "#8b5a2b";
+  const pantsShadow = "#7a4d24";
+  const shoes = "#3b2416";
+  const hiltColor = "#3b2416";
+  const swordColor = "#cfd8dc";
+
+  const walkFrame = ((frame ?? 0) === 1) ? 1 : 0;
+  const crouch = (!isWalking && !isAttacking && walkFrame === 1) ? 1 : 0;
+
+  ctx.imageSmoothingEnabled = false;
+
+  // head (slightly turned)
+  ctx.fillStyle = skin;
+  ctx.fillRect(-4, -12 + crouch, 8, 8);
+
+  // hair
+  ctx.fillStyle = hair;
+  ctx.fillRect(-4, -12 + crouch, 8, 3);
+  ctx.fillRect(-4, -9 + crouch, 2, 2);
+  ctx.fillRect(1, -9 + crouch, 3, 2);
+
+  // eyes (offset slightly toward the left)
+  ctx.fillStyle = eye;
+  ctx.save();
+  ctx.globalAlpha = 0.7;
+  ctx.fillRect(-2, -8 + crouch, 1, 1);
+  ctx.restore();
+  ctx.fillRect(0, -8 + crouch, 1, 1);
+
+  if (!isAttacking || isMirrored) {
+    // character-right arm (camera-left) - draw first so torso obscures it
+    ctx.fillStyle = tunicShadow;
+    ctx.fillRect(-6, -3 + crouch, 1, 7);
+    ctx.fillStyle = skinShadow;
+    ctx.fillRect(-6, 4 + crouch, isWalking ? 2 : 1, 2);
+  }
+
+  // character-right leg (camera-left) - draw first so torso obscures the top a bit
+  ctx.fillStyle = pantsShadow;
+  ctx.fillRect(-4, 2 + crouch, 4, 8 - crouch);
+
+  // torso
+  ctx.fillStyle = tunic;
+  ctx.fillRect(-5, -4 + crouch, 10, 8);
+
+  // subtle torso edge lines (waist to armpit) to separate sleeves
+  ctx.fillStyle = tunicEdge;
+  ctx.fillRect(-5, 0 + crouch, 1, 4);
+  ctx.fillRect(4, 0 + crouch, 1, 4);
+
+  if (isAttacking) {
+    const atkFrame = ((attackFrame ?? 0) === 1) ? 1 : 0;
+
+    // character-left leg (camera-right) - draw on top
+    ctx.fillStyle = pants;
+    ctx.fillRect(0, 4 + crouch, 5, 6 - crouch);
+    ctx.fillRect(-1, 4 + crouch, 2, 3);
+
+    // shoes
+    ctx.fillStyle = shoes;
+    ctx.fillRect(-4, 10, 4, 2);
+    ctx.fillRect(0, 10, 5, 2);
+
+    const mirrorWeapon = !isMirrored;
+    const mx = (x, w) => mirrorWeapon ? (-(x + w)) : x;
+
+    if (atkFrame === 0) {
+      // start of strike
+
+      // character-right arm (camera-left) - draw first so torso obscures it
+      ctx.fillStyle = tunicShadow;
+      ctx.fillRect(-6, -7 + crouch, 2, 5);
+      ctx.fillStyle = skinShadow;
+      ctx.fillRect(-6, -8 + crouch, 2, 1);
+
+      // sword
+      ctx.fillStyle = hiltColor;
+      ctx.fillRect(mx(3, 4), -9 + crouch, 3, 1);
+      ctx.fillStyle = swordColor;
+      ctx.fillRect(mx(3, 2), -16 + crouch, 1, 7);
+
+      // character-left arm (camera-right) - fully visible on top
+      ctx.fillStyle = tunic;
+      ctx.fillRect(4, -3 + crouch, 3, 7);
+      ctx.fillStyle = tunicEdge;
+      ctx.fillRect(4, -3 + crouch, 1, 7);
+      ctx.fillStyle = skin;
+      ctx.fillRect(4, 4 + crouch, 3, 2);
+    } else {
+      // end of strike
+
+      // character-right arm (camera-left)
+      ctx.fillStyle = tunicShadow;
+      ctx.fillRect(-9, -5 + crouch, 3, 2);
+      ctx.fillRect(-7, -4 + crouch, 4, 2);
+      ctx.fillStyle = skinShadow;
+      ctx.fillRect(-10, -5 + crouch, 1, 2);
+
+      // sword
+      ctx.fillStyle = hiltColor;
+      ctx.fillRect(-9, -7 + crouch, 1, 1);
+      ctx.fillRect(-10, -6 + crouch, 1, 1);
+      ctx.fillRect(-11, -5 + crouch, 1, 1);
+      ctx.fillRect(-12, -4 + crouch, 1, 1);
+      ctx.fillStyle = swordColor;
+      ctx.fillRect(-11, -6 + crouch, 1, 1);
+      ctx.fillRect(-12, -7 + crouch, 1, 1);
+      ctx.fillRect(-13, -8 + crouch, 1, 1);
+      ctx.fillRect(-14, -9 + crouch, 1, 1);
+      ctx.fillRect(-15, -10 + crouch, 1, 1);
+      ctx.fillRect(-16, -11 + crouch, 1, 1);
+
+      // character-left arm (camera-right) - fully visible on top
+      ctx.fillStyle = tunic;
+      ctx.fillRect(4, -3 + crouch, 3, 7);
+      ctx.fillStyle = tunicEdge;
+      ctx.fillRect(4, -3 + crouch, 1, 7);
+      ctx.fillStyle = skin;
+      ctx.fillRect(4, 4 + crouch, 3, 2);
+    }
+
+    return;
+  }
+
+  // character-left leg (camera-right) - draw on top
+  ctx.fillStyle = pants;
+  if (isWalking) {
+    if (walkFrame === 0) {
+      ctx.fillRect(0, 4 + crouch, 5, 5 - crouch);
+    } else {
+      ctx.fillRect(0, 4 + crouch, 5, 6 - crouch);
+    }
+  } else {
+    ctx.fillRect(0, 4 + crouch, 5, 6 - crouch);
+  }
+  ctx.fillRect(-1, 4 + crouch, 2, 3);
+
+  // shoes
+  ctx.fillStyle = shoes;
+  if (isWalking) {
+    if (walkFrame === 0) {
+      ctx.fillRect(-4, 10, 4, 2);
+      ctx.fillRect(0, 9, 5, 2);
+    } else {
+      ctx.fillRect(-4, 9, 4, 2);
+      ctx.fillRect(0, 10, 5, 2);
+    }
+  } else {
+    ctx.fillRect(-4, 10, 4, 2);
+    ctx.fillRect(0, 10, 5, 2);
+  }
+
+  if (!skipFrontArm) {
+    // character-left arm (camera-right) - fully visible on top
+    ctx.fillStyle = tunic;
+    ctx.fillRect(4, -3 + crouch, 3, 7);
+    ctx.fillStyle = tunicEdge;
+    ctx.fillRect(4, -3 + crouch, 1, 7);
+    ctx.fillStyle = skin;
+    ctx.fillRect(4, 4 + crouch, 3, 2);
+  }
+}
+
+function drawCharacterSouthEast(ctx, frame, isWalking, isAttacking, attackFrame) {
+  if (!isAttacking) {
+    ctx.save();
+    ctx.scale(-1, 1);
+    drawCharacterSouthWest(ctx, frame, isWalking, false, 0, true, false);
+    ctx.restore();
+    return;
+  }
+
+  const skin = "#f1c27d";
+  const skinShadow = "#d8aa6d";
+  const tunic = "#f5f5f5";
+  const tunicEdge = "#e1e1e1";
+  const tunicShadow = "#e7e7e7";
+  const hiltColor = "#3b2416";
+  const swordColor = "#cfd8dc";
+
+  const atkFrame = ((attackFrame ?? 0) === 1) ? 1 : 0;
+  const walkFrame = ((frame ?? 0) === 1) ? 1 : 0;
+  const crouch = (!isWalking && !isAttacking && walkFrame === 1) ? 1 : 0;
+
+  // base body for SE: mirror the SW base (non-attack) so the facing stays correct
+  ctx.save();
+  ctx.scale(-1, 1);
+  drawCharacterSouthWest(ctx, frame, isWalking, false, 0, true, true);
+  ctx.restore();
+
+  // SE attack overlay: use the camera-left arm (character right arm)
+  // frame 1: sword raised
+  if (atkFrame === 0) {
+    // arm (camera-left)
+    ctx.fillStyle = tunic;
+    ctx.fillRect(-6, -8 + crouch, 2, 6);
+    ctx.fillStyle = skin;
+    ctx.fillRect(-6, -9 + crouch, 2, 1);
+
+    // sword (up)
+    ctx.fillStyle = hiltColor;
+    ctx.fillRect(-7, -10 + crouch, 3, 1);
+    ctx.fillStyle = swordColor;
+    ctx.fillRect(-5, -18 + crouch, 1, 8);
+  } else {
+    // frame 2: follow-through diagonal (up-right)
+
+    // arm (camera-left) sweeping toward camera-right
+    ctx.fillStyle = tunic;
+    ctx.fillRect(-5, -4 + crouch, 3, 2);
+    ctx.fillRect(-3, -3 + crouch, 4, 2);
+
+    ctx.fillStyle = tunicShadow;
+    ctx.fillRect(-5, -2 + crouch, 3, 1);
+    ctx.fillRect(-3, -1 + crouch, 4, 1);
+    ctx.fillStyle = skin;
+    ctx.fillRect(0, -4 + crouch, 1, 2);
+
+    // sword (pixel chain) angled up-right
+    ctx.fillStyle = hiltColor;
+    ctx.fillRect(-2, -6 + crouch, 1, 1);
+    ctx.fillRect(-1, -5 + crouch, 1, 1);
+    ctx.fillRect(0, -4 + crouch, 1, 1);
+    ctx.fillRect(1, -3 + crouch, 1, 1);
+    ctx.fillStyle = swordColor;
+    ctx.fillRect(0, -5 + crouch, 1, 1);
+    ctx.fillRect(1, -6 + crouch, 1, 1);
+    ctx.fillRect(2, -7 + crouch, 1, 1);
+    ctx.fillRect(3, -8 + crouch, 1, 1);
+    ctx.fillRect(4, -9 + crouch, 1, 1);
+    ctx.fillRect(5, -10 + crouch, 1, 1);
+    ctx.fillRect(6, -11 + crouch, 1, 1);
+  }
+
+  // re-outline the near arm edge so it stays crisp on top
+  ctx.fillStyle = tunicEdge;
+  ctx.fillRect(-5, -3 + crouch, 1, 7);
+}
+
+function drawCharacterNorthEast(ctx, frame, isWalking, isAttacking, attackFrame) {
+  const skin = "#f1c27d";
+  const skinShadow = "#d8aa6d";
+  const hair = "#6b3f2a";
+  const eye = "#4a2c1f";
+  const tunic = "#f5f5f5";
+  const tunicShadow = "#e7e7e7";
+  const tunicEdge = "#e1e1e1";
+  const pants = "#8b5a2b";
+  const pantsShadow = "#7a4d24";
+  const shoes = "#3b2416";
+  const hiltColor = "#3b2416";
+  const swordColor = "#cfd8dc";
+
+  const walkFrame = ((frame ?? 0) === 1) ? 1 : 0;
+  const crouch = (!isWalking && !isAttacking && walkFrame === 1) ? 1 : 0;
+
+  ctx.imageSmoothingEnabled = false;
+
+  // head (mostly back, slightly turned)
+  ctx.fillStyle = skin;
+  ctx.fillRect(-4, -12 + crouch, 8, 8);
+
+  // hair (back + slight side)
+  ctx.fillStyle = hair;
+  ctx.fillRect(-4, -12 + crouch, 8, 6);
+  ctx.fillRect(-3, -6 + crouch, 6, 1);
+  ctx.fillRect(1, -9 + crouch, 3, 2);
+
+  // small eye hint on the turned side (camera-right)
+  ctx.fillStyle = eye;
+  ctx.fillRect(1, -8 + crouch, 1, 1);
+
+  // character-left arm (camera-left)
+  ctx.fillStyle = tunicShadow;
+  ctx.fillRect(-5, -3 + crouch, 3, 7);
+  ctx.fillStyle = skinShadow;
+  ctx.fillRect(-5, 4 + crouch, 3, 2);
+
+  // character-right leg (camera-right)
+  ctx.fillStyle = pantsShadow;
+  ctx.fillRect(-4, 2 + crouch, 4, 8 - crouch);
+
+  // torso (back)
+  ctx.fillStyle = tunic;
+  ctx.fillRect(-4, -4 + crouch, 9, 8);
+
+  // character-left leg (camera-left) - obscured
+  ctx.fillStyle = pants;
+  ctx.fillRect(0, 4 + crouch, 5, 6 - crouch);
+  ctx.fillRect(-1, 4 + crouch, 2, 3);
+
+  // shoes
+  ctx.fillStyle = shoes;
+  if (isWalking) {
+    if (walkFrame === 0) {
+      ctx.fillRect(-4, 10, 4, 2);
+      ctx.fillRect(0, 9, 5, 2);
+    } else {
+      ctx.fillRect(-4, 9, 4, 2);
+      ctx.fillRect(0, 10, 5, 2);
+    }
+  } else {
+    ctx.fillRect(-4, 10, 4, 2);
+    ctx.fillRect(0, 10, 5, 2);
+  }
+
+  if (isAttacking) {
+    const atkFrame = ((attackFrame ?? 0) === 1) ? 1 : 0;
+
+    // blend between north attack (vertical sword) and east attack (profile arm)
+    if (atkFrame === 0) {
+      // raised arm
+      ctx.fillStyle = tunic;
+      ctx.fillRect(4, -7 + crouch, 3, 5);
+      ctx.fillStyle = skin;
+      ctx.fillRect(4, -8 + crouch, 3, 1);
+
+      // sword (mostly vertical)
+      ctx.fillStyle = hiltColor;
+      ctx.fillRect(3, -9 + crouch, 5, 1);
+      ctx.fillStyle = swordColor;
+      ctx.fillRect(5, -18 + crouch, 1, 9);
+    } else {
+      // follow-through (diagonal up-right)
+      ctx.fillStyle = tunic;
+      ctx.fillRect(3, -4 + crouch, 5, 3);
+      ctx.fillStyle = skin;
+      ctx.fillRect(7, -4 + crouch, 1, 3);
+
+      ctx.fillStyle = hiltColor;
+      ctx.fillRect(6, -4 + crouch, 1, 1);
+      ctx.fillRect(7, -3 + crouch, 1, 1);
+      ctx.fillRect(8, -2 + crouch, 1, 1);
+      ctx.fillRect(9, -1 + crouch, 1, 1);
+      ctx.fillStyle = swordColor;
+      ctx.fillRect(7, -4 + crouch, 1, 1);
+      ctx.fillRect(8, -5 + crouch, 1, 1);
+      ctx.fillRect(9, -6 + crouch, 1, 1);
+      ctx.fillRect(10, -7 + crouch, 1, 1);
+      ctx.fillRect(11, -8 + crouch, 1, 1);
+    }
+
+    return;
+  }
+
+  // character-right arm (camera-right) - obscured/shadow
+  ctx.fillStyle = tunic;
+  ctx.fillRect(3, -3 + crouch, 3, 7);
+  ctx.fillStyle = tunicEdge;
+  ctx.fillRect(3, -3 + crouch, 1, 7);
+  ctx.fillStyle = skin;
+  ctx.fillRect(3, 4 + crouch, 3, 2);
+}
+
+function drawCharacterNorthWest(ctx, frame, isWalking, isAttacking, attackFrame) {
+  if (!isAttacking) {
+    ctx.save();
+    ctx.scale(-1, 1);
+    drawCharacterNorthEast(ctx, frame, isWalking, false, 0);
+    ctx.restore();
+    return;
+  }
+
+  const skin = "#f1c27d";
+  const skinShadow = "#d8aa6d";
+  const hair = "#6b3f2a";
+  const tunic = "#f5f5f5";
+  const tunicShadow = "#e7e7e7";
+  const tunicEdge = "#e1e1e1";
+  const pants = "#8b5a2b";
+  const pantsShadow = "#7a4d24";
+  const shoes = "#3b2416";
+  const hiltColor = "#3b2416";
+  const swordColor = "#cfd8dc";
+
+  const atkFrame = ((attackFrame ?? 0) === 1) ? 1 : 0;
+  const walkFrame = ((frame ?? 0) === 1) ? 1 : 0;
+  const crouch = (!isWalking && !isAttacking && walkFrame === 1) ? 1 : 0;
+
+  ctx.imageSmoothingEnabled = false;
+
+  ctx.save();
+  ctx.scale(-1, 1);
+
+  if (atkFrame === 0) {
+    ctx.fillStyle = hiltColor;
+    ctx.fillRect(-6, -9 + crouch, 2, 1);
+
+    ctx.fillStyle = swordColor;
+    ctx.fillRect(-5, -15 + crouch, 1, 6);
+
+    // character-left arm (camera-left)
+    ctx.fillStyle = tunicShadow;
+    ctx.fillRect(-5, -8 + crouch, 3, 7);
+    ctx.fillStyle = skinShadow;
+    ctx.fillRect(-5, -8 + crouch, 3, 2);
+
+    // head (mostly back, slightly turned)
+    ctx.fillStyle = skin;
+    ctx.fillRect(-4, -12 + crouch, 8, 8);
+
+    // hair (back + slight side)
+    ctx.fillStyle = hair;
+    ctx.fillRect(-4, -12 + crouch, 8, 6);
+    ctx.fillRect(-3, -6 + crouch, 6, 1);
+    ctx.fillRect(1, -9 + crouch, 3, 2);
+
+    // character-right leg (camera-right)
+    ctx.fillStyle = pantsShadow;
+    ctx.fillRect(-4, 2 + crouch, 4, 8 - crouch);
+
+    // torso (back) (width reduced by 1 from right side)
+    ctx.fillStyle = tunic;
+    ctx.fillRect(-4, -4 + crouch, 9, 8);
+
+    // character-left leg (camera-left) - obscured
+    ctx.fillStyle = pants;
+    ctx.fillRect(0, 4 + crouch, 5, 6 - crouch);
+    ctx.fillRect(-1, 4 + crouch, 2, 3);
+
+    // shoes
+    ctx.fillStyle = shoes;
+    if (isWalking) {
+      if (walkFrame === 0) {
+        ctx.fillRect(-4, 10, 4, 2);
+        ctx.fillRect(0, 9, 5, 2);
+      } else {
+        ctx.fillRect(-4, 9, 4, 2);
+        ctx.fillRect(0, 10, 5, 2);
+      }
+    } else {
+      ctx.fillRect(-4, 10, 4, 2);
+      ctx.fillRect(0, 10, 5, 2);
+    }
+
+    // character-right arm (camera-right) - obscured/shadow
+    ctx.fillStyle = tunic;
+    ctx.fillRect(3, -3 + crouch, 3, 7);
+    ctx.fillStyle = tunicEdge;
+    ctx.fillRect(3, -3 + crouch, 1, 7);
+    ctx.fillStyle = skin;
+    ctx.fillRect(3, 4 + crouch, 3, 2);
+
+    ctx.restore();
+    return;
+  }
+
+  ctx.fillStyle = swordColor;
+  ctx.fillRect(4, -9 + crouch, 1, 1);
+  ctx.fillRect(5, -10 + crouch, 1, 1);
+  ctx.fillRect(6, -11 + crouch, 1, 1);
+
+  // character-left arm (camera-left)
+  ctx.fillStyle = tunicShadow;
+  ctx.fillRect(-5, -5 + crouch, 3, 4);
+
+  // head (mostly back, slightly turned)
+  ctx.fillStyle = skin;
+  ctx.fillRect(-4, -12 + crouch, 8, 8);
+
+  // hair (back + slight side)
+  ctx.fillStyle = hair;
+  ctx.fillRect(-4, -12 + crouch, 8, 6);
+  ctx.fillRect(-3, -6 + crouch, 6, 1);
+  ctx.fillRect(1, -9 + crouch, 3, 2);
+
+  // character-right leg (camera-right)
+  ctx.fillStyle = pantsShadow;
+  ctx.fillRect(-4, 2 + crouch, 4, 8 - crouch);
+
+  // torso (back) (width reduced by 1 from right side)
+  ctx.fillStyle = tunic;
+  ctx.fillRect(-4, -4 + crouch, 9, 8);
+
+  // character-left leg (camera-left) - obscured
+  ctx.fillStyle = pants;
+  ctx.fillRect(0, 4 + crouch, 5, 6 - crouch);
+  ctx.fillRect(-1, 4 + crouch, 2, 3);
+
+  // shoes
+  ctx.fillStyle = shoes;
+  if (isWalking) {
+    if (walkFrame === 0) {
+      ctx.fillRect(-4, 10, 4, 2);
+      ctx.fillRect(0, 9, 5, 2);
+    } else {
+      ctx.fillRect(-4, 9, 4, 2);
+      ctx.fillRect(0, 10, 5, 2);
+    }
+  } else {
+    ctx.fillRect(-4, 10, 4, 2);
+    ctx.fillRect(0, 10, 5, 2);
+  }
+
+  // character-right arm (camera-right) - obscured/shadow
+  ctx.fillStyle = tunic;
+  ctx.fillRect(3, -3 + crouch, 3, 7);
+  ctx.fillStyle = tunicEdge;
+  ctx.fillRect(3, -3 + crouch, 1, 7);
+  ctx.fillStyle = skin;
+  ctx.fillRect(3, 4 + crouch, 3, 2);
+
+  ctx.restore();
+}
+
+function drawCharacterNorth(ctx, frame, isWalking, isAttacking, attackFrame) {
+  const skin = "#f1c27d";
+  const hair = "#6b3f2a";
+  const tunic = "#f5f5f5";
+  const tunicEdge = "#e1e1e1";
+  const pants = "#8b5a2b";
+  const shoes = "#3b2416";
+  const hiltColor = "#3b2416";
+  const swordColor = "#cfd8dc";
+
+  const s = 2;
+  const crouch = (!isWalking && !isAttacking && ((frame ?? 0) === 1)) ? 1 : 0;
+  const walkFrame = ((frame ?? 0) === 1) ? 1 : 0;
+
+  ctx.imageSmoothingEnabled = false;
+
+  // head (back)
+  ctx.fillStyle = skin;
+  ctx.fillRect(-4, -12 + crouch, 8, 8);
+
+  // hair (back of head)
+  ctx.fillStyle = hair;
+  ctx.fillRect(-4, -12 + crouch, 8, 6);
+  ctx.fillRect(-3, -6 + crouch, 6, 1);
+
+  // tunic / torso (back)
+  ctx.fillStyle = tunic;
+  ctx.fillRect(-5, -4 + crouch, 10, 8);
+
+  // subtle edge to separate sleeves from torso (waist to armpit)
+  ctx.fillStyle = tunicEdge;
+  ctx.fillRect(-5, 0 + crouch, 1, 4);
+  ctx.fillRect(4, 0 + crouch, 1, 4);
+
+  if (isAttacking) {
+    const atkFrame = ((attackFrame ?? 0) === 1) ? 1 : 0;
+
+    // left arm (down)
+    ctx.fillStyle = tunic;
+    ctx.fillRect(-7, -3 + crouch, 2, 7);
+    ctx.fillStyle = skin;
+    ctx.fillRect(-7, 4 + crouch, 2, 2);
+
+    // pants
+    ctx.fillStyle = pants;
+    ctx.fillRect(-5, 4 + crouch, 4, 6 - crouch);
+    ctx.fillRect(1, 4 + crouch, 4, 6 - crouch);
+    ctx.fillRect(-1, 4 + crouch, 2, 3);
+
+    // shoes
+    ctx.fillStyle = shoes;
+    ctx.fillRect(-5, 10, 4, 2);
+    ctx.fillRect(1, 10, 4, 2);
+
+    // right arm (raised high)
+    ctx.fillStyle = tunic;
+    ctx.fillRect(5, -4 + crouch, 3, 3);
+    if (atkFrame === 0) {
+      // start of strike
+      ctx.fillRect(6, -8 + crouch, 3, 5);
+      ctx.fillStyle = skin;
+      ctx.fillRect(6, -11 + crouch, 3, 3);
+
+      // sword
+      ctx.fillStyle = hiltColor;
+      ctx.fillRect(5, -12 + crouch, 5, 1);
+      ctx.fillStyle = swordColor;
+      ctx.fillRect(7, -22 + crouch, 1, 11);
+    } else {
+      // end of strike
+      // right arm (raised high)
+            ctx.fillStyle = tunic;
+            ctx.fillRect(5, -4 + crouch, 3, 3);
+
+			ctx.fillStyle = hiltColor;
+            ctx.fillRect(5, -7 + crouch, 5, 1);
+
+            // start of strike
+			ctx.fillStyle = tunic;
+            ctx.fillRect(6, -6 + crouch, 3, 5);
+            ctx.fillStyle = skin;
+            ctx.fillRect(6, -7 + crouch, 3, 1);
+
+            // sword
+            ctx.fillStyle = swordColor;
+            ctx.fillRect(7, -14 + crouch, 1, 7);
+      // ctx.fillRect(6, -2 + crouch, 3, 5);
+      // ctx.fillStyle = skin;
+      // ctx.fillRect(6, 2 + crouch, 3, 3);
+
+      // // sword
+      // ctx.fillStyle = hiltColor;
+      // ctx.fillRect(5, 5 + crouch, 5, 1);
+      // ctx.fillStyle = swordColor;
+      // ctx.fillRect(7, 5 + crouch, 1, 11);
+    }
+
+    return;
+  }
+
+  if (isWalking) {
+    // back limbs (smaller)
+    const backArmLeft = walkFrame === 0;
+    ctx.fillStyle = tunic;
+    ctx.fillRect(backArmLeft ? -7 : 5, -3, 2, 7);
+    ctx.fillStyle = skin;
+    ctx.fillRect(backArmLeft ? -7 : 5, 4, 2, 2);
+
+    // forward limbs (bigger)
+    const frontArmLeft = !backArmLeft;
+    ctx.fillStyle = tunic;
+    ctx.fillRect(frontArmLeft ? -7 : 4, -3, 3, 8);
+    ctx.fillStyle = skin;
+    ctx.fillRect(frontArmLeft ? -7 : 4, 5, 3, 2);
+  } else {
+    // arms (back view still shows sleeves)
+    ctx.fillStyle = tunic;
+    ctx.fillRect(-7, -3 + crouch, 2, 7);
+    ctx.fillRect(5, -3 + crouch, 2, 7);
+
+    // hands
+    ctx.fillStyle = skin;
+    ctx.fillRect(-7, 4 + crouch, 2, 2);
+    ctx.fillRect(5, 4 + crouch, 2, 2);
+  }
+
+  if (isWalking) {
+    // back leg (smaller)
+    const backLegLeft = walkFrame === 1;
+    ctx.fillStyle = pants;
+    ctx.fillRect(backLegLeft ? -5 : 1, 4, 4, 6);
+
+    // crotch
+    ctx.fillRect(-1, 4, 2, 3);
+
+    // forward leg (bigger)
+    const frontLegLeft = !backLegLeft;
+    ctx.fillRect(frontLegLeft ? -5 : 0, 4, 5, 7);
+
+    // shoes
+    ctx.fillStyle = shoes;
+    ctx.fillRect(backLegLeft ? -5 : 1, 10, 4, 2);
+    ctx.fillRect(frontLegLeft ? -5 : 0, 11, 5, 2);
+  } else {
+    // pants
+    ctx.fillStyle = pants;
+    ctx.fillRect(-5, 4 + crouch, 4, 6 - crouch);
+    ctx.fillRect(1, 4 + crouch, 4, 6 - crouch);
+    ctx.fillRect(-1, 4 + crouch, 2, 3);
+
+    // shoes
+    ctx.fillStyle = shoes;
+    ctx.fillRect(-5, 10, 4, 2);
+    ctx.fillRect(1, 10, 4, 2);
+  }
+}
+
+function drawCharacter(ctx, x, y, frame, facing, isWalking, isAttacking, attackFrame) {
+  const s = 2;
+  ctx.save();
+  ctx.translate(Math.round(x), Math.round(y));
+  ctx.scale(s, s);
+
+  if ((facing ?? "south") === "north") {
+    drawCharacterNorth(ctx, frame, isWalking, isAttacking, attackFrame);
+  } else if ((facing ?? "south") === "northeast") {
+    drawCharacterNorthEast(ctx, frame, isWalking, isAttacking, attackFrame);
+  } else if ((facing ?? "south") === "northwest") {
+    drawCharacterNorthWest(ctx, frame, isWalking, isAttacking, attackFrame);
+  } else if ((facing ?? "south") === "southwest") {
+    drawCharacterSouthWest(ctx, frame, isWalking, isAttacking, attackFrame, false, false);
+  } else if ((facing ?? "south") === "southeast") {
+    drawCharacterSouthEast(ctx, frame, isWalking, isAttacking, attackFrame);
+  } else if ((facing ?? "south") === "west") {
+    drawCharacterWest(ctx, frame, isWalking, isAttacking, attackFrame);
+  } else if ((facing ?? "south") === "east") {
+    drawCharacterEast(ctx, frame, isWalking, isAttacking, attackFrame);
+  } else {
+    drawCharacterSouth(ctx, frame, isWalking, isAttacking, attackFrame);
+  }
+
+  ctx.restore();
+}
+
+function tryEllipseSlideY(pos, targetY) {
+  const eps = 0.001;
+  const probe = { x: pos.x, y: targetY };
+
+  const cx = TREE_X + (TREE_CELL_W * CELL_SIZE) * 0.5;
+  const cy = TREE_Y + (TREE_CELL_H * CELL_SIZE) - 4;
+
+  const rx = TREE_ROOT_RX + PLAYER_RADIUS;
+  const ry = TREE_ROOT_RY + PLAYER_RADIUS;
+  const ny = (probe.y - cy) / ry;
+  const inside = 1 - ny * ny;
+  if (inside <= 0) return false;
+
+  const dx = rx * Math.sqrt(inside);
+  const newX = (cx < probe.x) ? (cx + dx + eps) : (cx - dx - eps);
+  const candidate = { x: newX, y: targetY };
+  if (!collides(candidate)) {
+    pos.x = newX;
+    pos.y = targetY;
+    return true;
+  }
+
+  return false;
+}
+
+function collides(pos) {
+  if (collidesTreeRoots(pos)) return true;
+
+  const minX = Math.floor(pos.x - PLAYER_RADIUS);
+  const maxX = Math.floor(pos.x + PLAYER_RADIUS);
+  const minY = Math.floor(pos.y - PLAYER_RADIUS);
+  const maxY = Math.floor(pos.y + PLAYER_RADIUS);
+
+  const minCX = Math.floor(minX / CELL_SIZE);
+  const maxCX = Math.floor(maxX / CELL_SIZE);
+  const minCY = Math.floor(minY / CELL_SIZE);
+  const maxCY = Math.floor(maxY / CELL_SIZE);
+
+  for (let cy = minCY; cy <= maxCY; cy++) {
+    for (let cx = minCX; cx <= maxCX; cx++) {
+      if (isBlocked(cx, cy)) return true;
+    }
+  }
+
+  return false;
+}
+
+function collidesTreeRoots(pos) {
+  const rootCenterX = TREE_X + (TREE_CELL_W * CELL_SIZE) * 0.5;
+  const rootCenterY = TREE_Y + (TREE_CELL_H * CELL_SIZE) - 4;
+
+  const rx = TREE_ROOT_RX + PLAYER_RADIUS;
+  const ry = TREE_ROOT_RY + PLAYER_RADIUS;
+  const dx = (pos.x - rootCenterX) / rx;
+  const dy = (pos.y - rootCenterY) / ry;
+  return dx * dx + dy * dy <= 1;
+}
+
+// interpolation
+function update() {
+  const now = performance.now();
+  const frameDt = Math.min(100, now - lastFrameTime);
+  lastFrameTime = now;
+  simAccumulator += frameDt;
+
+  while (simAccumulator >= TICK_MS) {
+    simAccumulator -= TICK_MS;
+
+    let dir = { x: 0, y: 0 };
+    if (keys["w"]) dir.y -= 1;
+    if (keys["s"]) dir.y += 1;
+    if (keys["a"]) dir.x -= 1;
+    if (keys["d"]) dir.x += 1;
+
+    const seq = nextSeq++;
+    pendingInputs.push({ seq, dir });
+
+    if (!renderPlayers[playerId]) {
+      renderPlayers[playerId] = { x: 400, y: 300, hp: 70 };
+    }
+    applyInput(renderPlayers[playerId], dir);
+
+    if (socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({
+        type: "input",
+        id: playerId,
+        seq: seq,
+        dir: dir
+      }));
+
+      if (targetNpcId != null && npcs[String(targetNpcId)] && renderPlayers[playerId]) {
+        const me = renderPlayers[playerId];
+        const t = npcs[String(targetNpcId)];
+        const dx = t.x - me.x;
+        const dy = t.y - me.y;
+        const inRange = (dx * dx + dy * dy) <= (22 * 22);
+        const now = performance.now();
+        if (inRange && (now - lastAttackSendMs) >= 1000) {
+          lastAttackSendMs = now;
+          socket.send(JSON.stringify({
+            type: "attack",
+            id: playerId,
+            target_id: targetNpcId
+          }));
+        }
+      }
+    }
+  }
+
+  localError.x *= 0.8;
+  localError.y *= 0.8;
+
+  const renderTime = now - INTERP_DELAY_MS;
+
+  if (snapshots.length >= 2) {
+    while (snapshots.length >= 2 && snapshots[1].t <= renderTime) {
+      snapshots.shift();
+    }
+
+    if (snapshots.length >= 2) {
+      const a = snapshots[0];
+      const b = snapshots[1];
+      const span = (b.t - a.t);
+      const alpha = span > 0 ? Math.min(1, Math.max(0, (renderTime - a.t) / span)) : 0;
+
+      const mapA = new Map(a.players.map(p => [String(p.id), p]));
+      const mapB = new Map(b.players.map(p => [String(p.id), p]));
+
+      for (let [id, pb] of mapB) {
+        if (id == playerId) continue;
+        const pa = mapA.get(id);
+        if (!pa) continue;
+
+        if (!renderPlayers[id]) {
+          renderPlayers[id] = { x: pb.x, y: pb.y, hp: pb.hp };
+        }
+
+        renderPlayers[id].x = pa.x + (pb.x - pa.x) * alpha;
+        renderPlayers[id].y = pa.y + (pb.y - pa.y) * alpha;
+        renderPlayers[id].hp = pb.hp;
+      }
+    }
+  }
+}
+
+// render
+function draw() {
+  if (typeof fillPixelGrass === "function") {
+    fillPixelGrass(ctx, canvas.width, canvas.height);
+  } else {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+  }
+
+  const healthBars = [];
+  const nowMs = performance.now();
+  const idleFrame = Math.floor(nowMs / 450) % 2;
+
+  for (let id in renderPlayers) {
+    let p = renderPlayers[id];
+
+    let drawX = p.x;
+    let drawY = p.y;
+    if (id == playerId) {
+      drawX += localError.x;
+      drawY += localError.y;
+    }
+
+    const facing = (id == playerId) ? (p.facing ?? localFacing) : "south";
+    const isWalking = (id == playerId) && (keys["w"] || keys["a"] || keys["s"] || keys["d"] || keys["ArrowUp"] || keys["ArrowLeft"] || keys["ArrowDown"] || keys["ArrowRight"]);
+    const isAttacking = (id == playerId) && (!!keys[" "] || !!keys["space"]);
+    const animFrame = isWalking ? (Math.floor(nowMs / 300) % 2) : idleFrame;
+    const attackFrame = Math.floor(nowMs / 120) % 2;
+    drawCharacter(ctx, drawX, drawY, animFrame, facing, isWalking, isAttacking, attackFrame);
+
+    const maxHp = 70;
+    const hp = (p.hp ?? maxHp);
+    if (hp < maxHp) {
+      healthBars.push({ x: drawX, y: drawY, hp: hp, maxHp: maxHp });
+    }
+  }
+
+  for (let id in npcs) {
+    const n = npcs[id];
+    ctx.fillStyle = "red";
+    ctx.beginPath();
+    ctx.arc(n.x, n.y, 10, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (targetNpcId != null && String(targetNpcId) === String(id)) {
+      ctx.strokeStyle = "red";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, 14, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    const maxHp = 100;
+    const hp = (n.hp ?? maxHp);
+    if (hp < maxHp) {
+      healthBars.push({ x: n.x, y: n.y, hp: hp, maxHp: maxHp });
+    }
+  }
+
+  // draw tree sprite (visual) AFTER players so they can go "behind" it
+  if (typeof drawPixelTree === "function") {
+    const p = 6 * TREE_PIXEL_SCALE;
+    const spriteW = TREE_SPRITE_PX_W * p;
+    const spriteH = TREE_SPRITE_PX_H * p;
+    const drawX = TREE_X + (TREE_CELL_W * CELL_SIZE - spriteW) / 2;
+    const drawY = TREE_Y + (TREE_CELL_H * CELL_SIZE - spriteH) / 2 - 6;
+
+    // subtle shadow
+    ctx.save();
+    ctx.globalAlpha = 0.22;
+    ctx.globalCompositeOperation = "multiply";
+    ctx.fillStyle = "#000";
+    ctx.imageSmoothingEnabled = false;
+    const rootCenterX = TREE_X + (TREE_CELL_W * CELL_SIZE) * 0.5;
+    const rootCenterY = TREE_Y + (TREE_CELL_H * CELL_SIZE) - 4;
+    ctx.beginPath();
+    ctx.ellipse(rootCenterX, rootCenterY, TREE_ROOT_RX * 1.05, TREE_ROOT_RY * 1.05, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    drawPixelTree(ctx, drawX, drawY, p);
+  }
+
+  // Draw health bars last so they are always visible on top.
+  for (let i = 0; i < healthBars.length; i++) {
+    const b = healthBars[i];
+    const maxHp = b.maxHp;
+    const hp = Math.max(0, Math.min(maxHp, b.hp ?? maxHp));
+    const frac = hp / maxHp;
+    const barW = 24;
+    const barH = 5;
+    const barX = b.x - barW / 2;
+    const barY = b.y - 34;
+
+    ctx.strokeStyle = "#b0b0b0";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(barX, barY, barW, barH);
+
+    ctx.fillStyle = "#2ecc71";
+    ctx.fillRect(barX, barY, barW * frac, barH);
+  }
+
+  // Floating damage numbers on top of everything.
+  const LIFE_MS = 900;
+  const RISE_PX = 22;
+  damageTexts = damageTexts.filter(t => (nowMs - t.t0) <= LIFE_MS);
+  for (let i = 0; i < damageTexts.length; i++) {
+    const t = damageTexts[i];
+    const age = nowMs - t.t0;
+    const a = Math.max(0, Math.min(1, 1 - age / LIFE_MS));
+    const rise = (age / LIFE_MS) * RISE_PX;
+
+    let ex = t.x;
+    let ey = t.y;
+
+    if (!t.is_npc && String(t.entity_id) === String(playerId) && renderPlayers[playerId]) {
+      ex = renderPlayers[playerId].x + localError.x;
+      ey = renderPlayers[playerId].y + localError.y;
+    } else if (t.is_npc && npcs[String(t.entity_id)]) {
+      ex = npcs[String(t.entity_id)].x;
+      ey = npcs[String(t.entity_id)].y;
+    } else if (!t.is_npc && renderPlayers[String(t.entity_id)]) {
+      ex = renderPlayers[String(t.entity_id)].x;
+      ey = renderPlayers[String(t.entity_id)].y;
+    }
+
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.font = "bold 14px Arial";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "black";
+    ctx.fillStyle = (t.color === "red") ? "#ff3b30" : ((t.color === "green") ? "#2ecc71" : "#ffffff");
+
+    const txt = String(t.amount);
+    const tx = ex;
+    const ty = ey - 28 - rise;
+    ctx.strokeText(txt, tx, ty);
+    ctx.fillText(txt, tx, ty);
+    ctx.restore();
+  }
+}
+
+// game loop
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+loop();
+</script>
+</body>
+</html>
